@@ -60,6 +60,10 @@ Mod+Alt+T { spawn "dms" "ipc" "call" "widget" "toggle" "omarchyThemes"; }
 a `colors.toml` is enough. Extra wallpapers go in
 `~/.config/omarchy/backgrounds/<theme>/`.
 
+**Theme something else** with Omarchy's own hooks: bash files in
+`~/.config/omarchy/hooks/theme-set.d/` run after each switch, with the theme's
+name as `$1`. The palette is in `~/.local/state/omarchy/current/theme/colors.toml`.
+
 ## How it works
 
 Omarchy's `omarchy-theme-set` runs unmodified from a git checkout in its headless

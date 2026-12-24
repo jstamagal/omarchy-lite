@@ -426,6 +426,9 @@ def set_theme(name):
         sys.exit(f"omarchy-theme-set failed ({done.returncode}):\n{done.stdout}{done.stderr}")
     apply()
     print(f"theme: {folder}")
+    hook = engine("omarchy-hook", "theme-set", folder)
+    if hook.stderr.strip() or "Hook failed" in hook.stdout:
+        warn(f"theme-set hook: {hook.stdout}{hook.stderr}".strip())
 
 
 def has_font(family):
