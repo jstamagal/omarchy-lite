@@ -57,7 +57,8 @@ Mod+Alt+T { spawn "dms" "ipc" "call" "widget" "toggle" "omarchyThemes"; }
 ```
 
 **Your own themes** go in `~/.config/omarchy/themes/<name>/`, in Omarchy's format;
-a `colors.toml` is enough. Extra wallpapers go in
+a `colors.toml` is enough. Add
+`blur_saturation = "1.1"` there to mute the wallpaper behind the glass (default 1.35). Extra wallpapers go in
 `~/.config/omarchy/backgrounds/<theme>/`.
 
 **Theme something else** with Omarchy's own hooks: bash files in

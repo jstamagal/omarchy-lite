@@ -478,6 +478,9 @@ def render_niri():
         return
     ring = niri_ring((THEME / "hyprland.lua").read_text())
     text = (THEME / "niri.kdl").read_text().replace("@RING@", ring)
+    saturation = engine("omarchy-theme-color", "blur_saturation").stdout.strip()
+    if re.fullmatch(r"\d+(\.\d+)?", saturation):
+        text = re.sub(r"(?<=saturation )[\d.]+", saturation, text)
     colors_only = "layout {\n    focus-ring {\n        " + ring + "\n    }\n}\n"
     errors = ""
     for candidate in (text, colors_only):
