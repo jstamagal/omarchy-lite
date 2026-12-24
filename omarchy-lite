@@ -498,7 +498,7 @@ def render_niri():
 def wallpapers():
     name = current_theme()
     images = []
-    for folder in (CONFIG / "omarchy/backgrounds" / name, WALLPAPERS / name, THEME / "backgrounds"):
+    for folder in (CONFIG / "omarchy/backgrounds" / name, USER_THEMES / name / "backgrounds", WALLPAPERS / name, THEME / "backgrounds"):
         if folder.is_dir():
             images += sorted(p for p in folder.iterdir() if p.suffix.lower() in IMAGES)
         if images and folder != CONFIG / "omarchy/backgrounds" / name:
