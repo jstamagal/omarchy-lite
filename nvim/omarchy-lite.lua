@@ -24,12 +24,24 @@ local function distance(a, b)
 	return sum
 end
 
+-- Whether a colour looks green or teal: hue 70 to 195, unless nearly grey.
+local function greenish(color)
+	local r, g, b = tonumber(color:sub(2, 3), 16), tonumber(color:sub(4, 5), 16), tonumber(color:sub(6, 7), 16)
+	local high, low = math.max(r, g, b), math.min(r, g, b)
+	if high - low < 25 or r == high and g < high then
+		return false
+	end
+	local hue = g == high and 60 * (2 + (b - r) / (high - low)) or 60 * (4 + (r - g) / (high - low))
+	return hue >= 70 and hue <= 195
+end
+
 return {
 	-- Listed by all-themes.lua for Omarchy 3; no theme uses it and its repo is gone.
 	{ "gthelding/monokai-pro.nvim", enabled = false },
 
 	-- Most themes paint INSERT green whatever they look like. Use the accent for
-	-- NORMAL and the first colour that stands apart from it for INSERT.
+	-- NORMAL and, for INSERT, the first colour that stands apart from it and is not
+	-- green or teal.
 	{
 		"nvim-lualine/lualine.nvim",
 		opts = function(_, opts)
@@ -46,8 +58,8 @@ return {
 					theme[mode].b = { bg = "None", fg = color }
 				end
 				paint("normal", colors.accent)
-				for _, name in ipairs({ "cyan", "magenta", "orange", "green", "foreground" }) do
-					if colors[name] and distance(colors[name], colors.accent) > 120 then
+				for _, name in ipairs({ "blue", "magenta", "cyan", "orange", "yellow", "green", "red", "foreground" }) do
+					if colors[name] and not greenish(colors[name]) and distance(colors[name], colors.accent) > 100 then
 						paint("insert", colors[name])
 						break
 					end
