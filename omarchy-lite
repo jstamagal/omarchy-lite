@@ -190,6 +190,14 @@ def install_nvim():
             continue
         (NVIM / target).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(package / source, NVIM / target)
+    # The theme template and all-themes.lua can name aether's repo differently, and
+    # lazy.nvim then reports "Origin has changed" after each theme switch.
+    repo = r'"[\w.-]+/aether\.nvim",'
+    used = re.search(repo, (OMARCHY / "default/themed/neovim.lua.tpl").read_text())
+    if used:
+        edit(NVIM / "lua/plugins/all-themes.lua", lambda text: re.sub(repo, used[0], text))
+    # Listed by all-themes.lua for Omarchy 3; no theme uses it and its repo is gone.
+    write(NVIM / "lua/plugins/omarchy-lite.lua", 'return { "gthelding/monokai-pro.nvim", enabled = false }\n')
     link(THEME / "neovim.lua", NVIM / "lua/plugins/theme.lua")
 
 
