@@ -1,0 +1,632 @@
+#!/usr/bin/env python3
+"""omarchy-lite: Omarchy's Neovim setup and theme engine on a niri + DMS desktop.
+
+Upstream git checkouts are used unmodified. Omarchy's own omarchy-theme-set runs
+in its headless mode, which renders a theme but touches no desktop; this script
+then hands the result to niri, DMS, the terminals, btop, VS Code and Neovim.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from pathlib import Path
+
+HOME = Path.home()
+TOOL = Path(__file__).resolve().parent
+CONFIG = HOME / ".config"
+DATA = HOME / ".local/share/omarchy-lite"
+OMARCHY = DATA / "omarchy"
+PKGS = DATA / "pkgs"
+WALLPAPERS = DATA / "backgrounds"
+STAGED_WALLPAPERS = DATA / "packaged-themes"
+CURRENT = HOME / ".local/state/omarchy/current"
+THEME = CURRENT / "theme"
+STATE = HOME / ".local/state/omarchy-lite.json"
+USER_THEMES = CONFIG / "omarchy/themes"
+NVIM = CONFIG / "nvim"
+DMS = CONFIG / "dms"
+PLUGIN = "omarchyThemes"
+PATTERN = "dms-pattern"  # the wallpaper DMS draws itself in the theme colours
+FONT = "MonaspiceKr Nerd Font Mono"  # used in templates/ when installed
+IMAGES = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
+
+REPOS = [
+    # checkout, url, the only folders needed (None: all)
+    (OMARCHY, "https://github.com/basecamp/omarchy.git", ["bin", "default", "themes"]),
+    (PKGS, "https://github.com/omacom-io/omarchy-pkgs.git", ["pkgbuilds/omarchy-nvim"]),
+    (WALLPAPERS, "https://github.com/omacom/omarchy-themes-backgrounds.git", None),
+    (DATA / "cursors", "https://github.com/vinceliuice/WhiteSur-cursors.git", ["dist"]),
+]
+
+
+def say(text):
+    print(f"\033[1;36m::\033[0m {text}", flush=True)
+
+
+def warn(text):
+    print(f"\033[1;33m!!\033[0m {text}", file=sys.stderr, flush=True)
+
+
+def run(*cmd, check=True, **kw):
+    return subprocess.run([str(c) for c in cmd], check=check, text=True, **kw)
+
+
+def quiet(*cmd, **kw):
+    """Run a command that is allowed to fail; return its CompletedProcess."""
+    try:
+        return run(*cmd, check=False, capture_output=True, **kw)
+    except FileNotFoundError as error:
+        return subprocess.CompletedProcess(cmd, 127, "", str(error))
+
+
+def write(path, text):
+    """Replace a file in one step. Follows a symlink to the real file."""
+    path = Path(path)
+    path = path.resolve() if path.is_symlink() else path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    mode = path.stat().st_mode & 0o777 if path.exists() else 0o644
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    with os.fdopen(fd, "w") as out:
+        out.write(text)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def link(target, path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    path.symlink_to(target)
+
+
+def trash(path):
+    if path.is_symlink():
+        path.unlink()
+    elif path.exists():
+        if shutil.which("trash-put"):
+            run("trash-put", path)
+        else:
+            path.rename(path.with_name(path.name + ".before-omarchy-lite"))
+
+
+def load(path, default):
+    return json.loads(path.read_text()) if path.exists() else default
+
+
+# ---------------------------------------------------------------- edited files
+
+
+def without_block(text, mark):
+    return re.sub(rf"\n?{re.escape(mark)} omarchy-lite begin\n.*?{re.escape(mark)} omarchy-lite end\n", "", text, flags=re.S)
+
+
+def add_block(text, mark, body, after=None):
+    """Put body in a marked block: after the last match of `after`, else at the end."""
+    text = without_block(text, mark)
+    block = f"\n{mark} omarchy-lite begin\n{body}\n{mark} omarchy-lite end\n"
+    hits = list(re.finditer(after, text, re.M)) if after else []
+    if hits:
+        end = text.find("\n", hits[-1].end())
+        end = len(text) if end < 0 else end + 1
+        return text[:end] + block + text[end:]
+    return text + ("" if not text or text.endswith("\n") else "\n") + block
+
+
+def edit(path, change):
+    if path.exists():
+        old = path.read_text()
+        new = change(old)
+        if new != old:
+            write(path, new)
+
+
+# ------------------------------------------------------------------------- git
+
+
+def fetch(path, url, folders):
+    if not (path / ".git").exists():
+        say(f"cloning {url}")
+        sparse = ["--sparse"] if folders else []
+        run("git", "clone", "-q", "--depth", "1", "--filter=blob:none", *sparse, url, path)
+        if folders:
+            run("git", "-C", path, "sparse-checkout", "set", *folders)
+        return
+    say(f"updating {path.name}")
+    run("git", "-C", path, "fetch", "-q", "--depth", "1", "origin", "HEAD")
+    run("git", "-C", path, "reset", "-q", "--hard", "FETCH_HEAD")
+
+
+def sources():
+    DATA.mkdir(parents=True, exist_ok=True)
+    for repo in REPOS:
+        fetch(*repo)
+    # The wallpaper repo is <theme>/<image>; the engine wants <theme>/backgrounds.
+    shutil.rmtree(STAGED_WALLPAPERS, ignore_errors=True)
+    for folder in WALLPAPERS.iterdir():
+        if folder.is_dir() and not folder.name.startswith("."):
+            link(folder, STAGED_WALLPAPERS / folder.name / "backgrounds")
+
+
+# ---------------------------------------------------------------------- Neovim
+
+
+def install_nvim():
+    """Do what Omarchy's omarchy-nvim package does, following its PKGBUILD."""
+    if not shutil.which("nvim"):
+        warn("nvim is not installed; skipped the Neovim setup")
+        return
+    package = PKGS / "pkgbuilds/omarchy-nvim"
+    recipe = (package / "PKGBUILD").read_text()
+    commit = re.search(r"^_starter_commit=(\w+)", recipe, re.M)[1]
+    files = re.findall(r'install -Dm644 "\$srcdir/([^"]+)" "\$XDG_CONFIG_HOME/nvim/([^"]+)"', recipe)
+    if not files:
+        sys.exit("omarchy-nvim's PKGBUILD changed shape: no config files found in it")
+
+    starter = DATA / "lazyvim-starter"
+    if not (starter / ".git").exists():
+        run("git", "init", "-q", starter)
+        run("git", "-C", starter, "remote", "add", "origin", "https://github.com/LazyVim/starter.git")
+    if quiet("git", "-C", starter, "rev-parse", "HEAD").stdout.strip() != commit:
+        run("git", "-C", starter, "fetch", "-q", "--depth", "1", "origin", commit)
+        run("git", "-C", starter, "reset", "-q", "--hard", "FETCH_HEAD")
+
+    ours = (NVIM / "lua/plugins/omarchy-theme-hotreload.lua").exists()
+    if (NVIM / "init.lua").exists() and not ours:
+        old = NVIM.with_name(f"nvim.before-omarchy-lite.{int(time.time())}")
+        say(f"moving the existing Neovim config to {old}")
+        NVIM.rename(old)
+    say("installing the Omarchy Neovim config")
+    if not ours:
+        shutil.copytree(starter, NVIM, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git"))
+    for source, target in files:
+        # Which LazyVim extras are on is the user's choice once it exists.
+        if target == "lazyvim.json" and ours and (NVIM / target).exists():
+            continue
+        (NVIM / target).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(package / source, NVIM / target)
+    link(THEME / "neovim.lua", NVIM / "lua/plugins/theme.lua")
+
+
+def install_nvim_plugins():
+    if shutil.which("nvim"):
+        say("installing Neovim plugins")
+        done = quiet("nvim", "--headless", "+Lazy! install", "+qa!", timeout=900)
+        if done.returncode:
+            warn(f"nvim plugin install failed:\n{done.stderr[-2000:]}")
+
+
+# ------------------------------------------------------------------------- DMS
+
+
+def dms_running():
+    return quiet("dms", "ipc", "call", "theme", "getMode").stdout.strip() in ("dark", "light")
+
+
+def dms_ipc(*args):
+    done = quiet("dms", "ipc", "call", *args)
+    out = (done.stdout + done.stderr).strip()
+    if done.returncode or "ERROR" in out or "FAIL" in out:
+        warn(f"dms ipc {' '.join(map(str, args))}: {out}")
+
+
+def install_dms():
+    """Glass look, colours from the Omarchy theme, and hands off other programs."""
+    path = DMS / "settings.json"
+    if not (shutil.which("dms") and path.exists()):
+        return
+    say("DMS: glass look, theme picker, and no more recolouring other programs")
+    link(TOOL / "dms-plugin", DMS / "plugins" / PLUGIN)
+    if dms_running():
+        dms_ipc("plugin-scan", "scan")
+        time.sleep(1)
+        dms_ipc("plugins", "enable", PLUGIN)
+        time.sleep(1)
+    else:
+        plugins = load(DMS / "plugin_settings.json", {})
+        plugins.setdefault(PLUGIN, {})["enabled"] = True
+        write(DMS / "plugin_settings.json", json.dumps(plugins, indent=2))
+
+    settings = load(path, {})
+    glass = load(TOOL / "dms-glass.json", {})
+    fonts = {key: name for key, name in glass["settings"].items() if key.endswith("FontFamily") or key == "fontFamily"}
+    missing = {key for key, name in fonts.items() if not has_font(name)}
+    wanted = {
+        **{key: value for key, value in glass["settings"].items() if key not in missing},
+        "currentThemeName": "custom",
+        "currentThemeCategory": "custom",
+        "customThemeFile": str(CURRENT / "dms.json"),
+        "runDmsMatugenTemplates": False,
+        "runUserMatugenTemplates": False,
+        "matugenTemplateGtk": False,
+        "matugenTemplateNeovim": False,
+        "barConfigs": [{**bar, **glass["bar"]} for bar in settings.get("barConfigs", [])],
+        "dockConfigs": [{**dock, **glass["dock"]} for dock in settings.get("dockConfigs", [])],
+    }
+    for bar in wanted["barConfigs"][:1]:
+        names = [w if isinstance(w, str) else w.get("id") for side in ("leftWidgets", "centerWidgets", "rightWidgets") for w in bar.get(side, [])]
+        if PLUGIN not in names:
+            bar["rightWidgets"] = [{"id": PLUGIN, "enabled": True}, *bar.get("rightWidgets", [])]
+
+    state = load(STATE, {})
+    if "dms" not in state:
+        state["dms"] = {key: settings.get(key) for key in wanted}
+        write(STATE, json.dumps(state, indent=2))
+    write(path, json.dumps({**settings, **wanted}, indent=2))
+    detach_dms()
+    check_webp()
+
+
+def detach_dms():
+    """Remove the colour files DMS left in other programs, and their includes."""
+    def drop(pattern):
+        return lambda text: re.sub(pattern, "", text, flags=re.M)
+
+    edit(CONFIG / "kitty/kitty.conf", drop(r"^(# Dank color generation|include dank-\w+\.conf)\n"))
+    edit(CONFIG / "ghostty/config", drop(r"^theme = dankcolors\n"))
+    edit(CONFIG / "niri/config.kdl", drop(r'^include "dms/colors\.kdl".*\n'))
+    edit(CONFIG / "foot/foot.ini", drop(r"^include=.*dank-colors\.ini\n"))
+    for version in ("gtk-3.0", "gtk-4.0"):
+        css = CONFIG / version / "gtk.css"
+        if css.is_symlink() and os.readlink(css).endswith("dank-colors.css"):
+            css.unlink()
+        edit(css, drop(r"""^@import .*dank-colors\.css.*\n?"""))
+        trash(CONFIG / version / "dank-colors.css")
+    for name in ("kitty/dank-tabs.conf", "kitty/dank-theme.conf", "foot/dank-colors.ini", "ghostty/themes/dankcolors",
+                 "niri/dms/colors.kdl", "nvim/colors/dms.lua", "nvim/lua/lualine/themes/dms.lua"):
+        trash(CONFIG / name)
+
+
+# ------------------------------------------------------------------- the wiring
+
+
+def install_wiring():
+    say("wiring niri, terminals and btop to the current theme")
+    for template in (TOOL / "templates").glob("*.tpl"):
+        link(template, CONFIG / "omarchy/themed" / template.name)
+
+    cursors = HOME / ".local/share/icons/WhiteSur-cursors"
+    if not cursors.exists():
+        link(DATA / "cursors/dist", cursors)
+
+    # After the last include, so rules further down in the file still win.
+    edit(CONFIG / "niri/config.kdl", lambda text: add_block(
+        text, "//", f'include "{CURRENT}/niri.kdl" optional=true', after=r"^include .*"))
+    edit(CONFIG / "foot/foot.ini", lambda text: add_block(text, "#", f"[main]\ninclude={THEME}/foot.ini"))
+    edit(CONFIG / "ghostty/config", lambda text: add_block(text, "#", f"config-file = ?{THEME}/ghostty.conf"))
+    edit(CONFIG / "kitty/kitty.conf", lambda text: add_block(text, "#", f"include {THEME}/kitty.conf"))
+    # kitty lets these two override every colour in kitty.conf.
+    for name in ("dark-theme.auto.conf", "light-theme.auto.conf"):
+        path = CONFIG / "kitty" / name
+        if path.exists() and not path.is_symlink():
+            trash(path)
+            link(THEME / "kitty.conf", path)
+
+    if (CONFIG / "btop/btop.conf").exists():
+        link(THEME / "btop.theme", CONFIG / "btop/themes/current.theme")
+        edit(CONFIG / "btop/btop.conf", lambda text: re.sub(
+            r"^theme_background = .*", "theme_background = false",
+            re.sub(r"^color_theme = .*", 'color_theme = "current"', text, flags=re.M), flags=re.M))
+
+    # `foot --server` reads its config once, so its later windows need telling.
+    hook = (f'if [[ $TERM == foot* && -z $SSH_CONNECTION && -z $TMUX && -t 1 && -r {CURRENT}/osc ]]; then\n'
+            f'  command cat {CURRENT}/osc\nfi')
+    for name in (".zshrc", ".bashrc"):
+        edit(HOME / name, lambda text: add_block(text, "#", hook))
+
+
+# --------------------------------------------------------------------- themes
+
+
+def engine(*cmd):
+    """Run an Omarchy command from the checkout, desktop side switched off."""
+    env = {
+        **os.environ,
+        "OMARCHY_PATH": str(OMARCHY),
+        "OMARCHY_PACKAGED_THEMES_PATH": str(STAGED_WALLPAPERS),
+        "OMARCHY_THEME_HEADLESS": "1",
+        "PATH": f"{TOOL / 'shims'}:{OMARCHY / 'bin'}:{os.environ['PATH']}",
+    }
+    return run(*cmd, check=False, capture_output=True, env=env)
+
+
+def theme_dirs():
+    found = {}
+    for base in (OMARCHY / "themes", USER_THEMES):
+        if base.is_dir():
+            found.update({d.name: d for d in base.iterdir() if d.is_dir()})
+    return dict(sorted(found.items()))
+
+
+def current_theme():
+    name = CURRENT / "theme.name"
+    return name.read_text().strip() if name.exists() else ""
+
+
+def describe(name, folder):
+    colors = {}
+    if (folder / "colors.toml").exists():
+        colors = tomllib.loads((folder / "colors.toml").read_text())
+    preview = folder / "preview.png"
+    return {
+        "id": name,
+        "name": name.replace("-", " ").title(),
+        "mode": colors.get("mode", "dark"),
+        "background": colors.get("background", "#000000"),
+        "foreground": colors.get("foreground", "#ffffff"),
+        "swatches": [colors[k] for k in ("accent", "red", "yellow", "green", "cyan", "blue", "magenta") if k in colors],
+        "preview": str(preview) if preview.exists() else "",
+        "current": name == current_theme(),
+    }
+
+
+def hypr_colors(text, which):
+    """Colours and angle of a Hyprland border setting in a theme's hyprland.lua."""
+    found = re.search(rf"local {which}_border_color = (.+)", text)
+    if not found:
+        return [], 0
+    colors = []
+    for rgb, hexa in re.findall(r"rgba?\(([0-9a-fA-F]{6,8})\)|#([0-9a-fA-F]{6,8})", found[1]):
+        colors.append("#" + (rgb or hexa))
+    angle = re.search(r"angle = (-?[\d.]+)", found[1])
+    return colors, float(angle[1]) if angle else 0
+
+
+def niri_ring(hyprland):
+    """The Hyprland border as niri focus-ring lines."""
+    active, angle = hypr_colors(hyprland, "active")
+    inactive, _ = hypr_colors(hyprland, "inactive")
+    active = active or ["#ffffff"]
+    # Hyprland's 0 degrees points right, niri's (like CSS) points up.
+    lines = [f'active-gradient from="{active[0]}" to="{active[-1]}" angle={round(angle + 90) % 360}'
+             if len(active) > 1 else f'active-color "{active[0]}"']
+    lines.append(f'inactive-color "{inactive[0] if inactive else "#595959aa"}"')
+    return "\n        ".join(lines)
+
+
+def niri_binary():
+    for pid in quiet("pgrep", "-x", "niri").stdout.split():
+        try:
+            if os.stat(f"/proc/{pid}").st_uid == os.getuid():
+                exe = os.readlink(f"/proc/{pid}/exe")
+                if os.access(exe, os.X_OK):
+                    return exe
+        except OSError:
+            continue
+    return shutil.which("niri")
+
+
+def osc(foot, alpha):
+    """Escape codes that give a running foot the colours in its theme file."""
+    color = dict(re.findall(r"^([\w-]+)=([0-9a-fA-F]{6})\b", foot, re.M))
+    cursor = re.search(r"^cursor=\w+ (\w+)", foot, re.M)
+    out = [f"10;#{color['foreground']}", f"11;[{alpha}]#{color['background']}",
+           f"17;#{color['selection-background']}", f"19;#{color['selection-foreground']}"]
+    if cursor:
+        out.append(f"12;#{cursor[1]}")
+    out += [f"4;{i};#{color[f'regular{i}' if i < 8 else f'bright{i - 8}']}" for i in range(16)]
+    return "".join(f"\033]{code}\007" for code in out)
+
+
+def glass_percent(mode):
+    return load(STATE, {}).get("glass", {}).get(mode, 62 if mode == "dark" else 75)
+
+
+def set_theme(name):
+    folder = name.strip().lower().replace(" ", "-")
+    if folder not in theme_dirs():
+        sys.exit(f"no theme called {name!r}; see: omarchy-lite list")
+    done = engine("omarchy-theme-set", folder)
+    if done.returncode or current_theme() != folder:
+        sys.exit(f"omarchy-theme-set failed ({done.returncode}):\n{done.stdout}{done.stderr}")
+    apply()
+    print(f"theme: {folder}")
+
+
+def has_font(family):
+    return bool(quiet("fc-list", f":family={family}", "family").stdout.strip())
+
+
+def finish_render():
+    """Fill in what Omarchy's templates cannot know. Returns the theme's mode."""
+    mode = engine("omarchy-theme-color", "mode").stdout.strip() or "dark"
+    percent = glass_percent(mode)
+    font = has_font(FONT)
+    for name in ("foot.ini", "ghostty.conf"):
+        edit(THEME / name, lambda text: text.replace("@ALPHA@", f"{percent / 100:.2f}"))
+        edit(THEME / name, lambda text: re.sub(r"^(alpha=|background-opacity = )[\d.]+", rf"\g<1>{percent / 100:.2f}", text, flags=re.M))
+        if not font:
+            edit(THEME / name, lambda text: re.sub(rf"^font.*{FONT}.*\n|^font-family = \"\"\n", "", text, flags=re.M))
+    write(CURRENT / "osc", osc((THEME / "foot.ini").read_text(), percent))
+    write(CURRENT / "dms.json", (THEME / "dms.json").read_text())
+    render_niri()
+    return mode
+
+
+def apply():
+    """Give the rendered theme to everything on this desktop."""
+    mode = finish_render()
+    if niri_binary():
+        quiet(niri_binary(), "msg", "action", "load-config-file")
+    if dms_running():
+        dms_ipc("theme", mode)
+    else:
+        scheme = "prefer-light" if mode == "light" else "prefer-dark"
+        quiet("gsettings", "set", "org.gnome.desktop.interface", "color-scheme", scheme)
+    show_wallpaper()
+
+    for command in ("omarchy-restart-terminal", "omarchy-theme-set-tmux", "omarchy-restart-btop", "omarchy-theme-set-vscode"):
+        done = engine(command)
+        if done.returncode:
+            warn(f"{command}: {done.stderr.strip()}")
+    # A light/dark flip makes foot reload the colours it started with; go last.
+    time.sleep(0.7)
+    engine("omarchy-theme-set-foot")
+
+
+def render_niri():
+    niri = niri_binary()
+    if not niri:
+        return
+    ring = niri_ring((THEME / "hyprland.lua").read_text())
+    text = (THEME / "niri.kdl").read_text().replace("@RING@", ring)
+    colors_only = "layout {\n    focus-ring {\n        " + ring + "\n    }\n}\n"
+    errors = ""
+    for candidate in (text, colors_only):
+        with tempfile.NamedTemporaryFile("w", suffix=".kdl") as tmp:
+            tmp.write(candidate)
+            tmp.flush()
+            done = quiet(niri, "validate", "-c", tmp.name)
+        if done.returncode == 0:
+            write(CURRENT / "niri.kdl", candidate)
+            if errors:
+                warn(f"this niri does not take the glass look, using the border colours only:\n{errors}")
+            break
+        errors = done.stderr[-1500:]
+    else:
+        warn(f"niri rejected the theme, kept the previous one:\n{errors}")
+
+
+def wallpapers():
+    name = current_theme()
+    images = []
+    for folder in (CONFIG / "omarchy/backgrounds" / name, WALLPAPERS / name, THEME / "backgrounds"):
+        if folder.is_dir():
+            images += sorted(p for p in folder.iterdir() if p.suffix.lower() in IMAGES)
+        if images and folder != CONFIG / "omarchy/backgrounds" / name:
+            break
+    return images
+
+
+def show_wallpaper(step=0):
+    """Show this theme's wallpaper: the one last picked for it, or the next."""
+    dms = dms_running()
+    images = {path.name: path for path in wallpapers()}
+    names = [*images, PATTERN] if dms else [*images]
+    if not names:
+        return
+    theme = current_theme()
+    state = load(STATE, {})
+    picks = state.setdefault("wallpaper", {})
+    shown = picks.get(theme)
+    name = names[(names.index(shown) + step) % len(names)] if shown in names else names[0]
+    if picks.get(theme) != name:
+        picks[theme] = name
+        write(STATE, json.dumps(state, indent=2))
+    if name == PATTERN:
+        dms_ipc("wallpaper", "clear")
+    else:
+        # Point outside theme/, whose files are replaced under the same names.
+        link(images[name], CURRENT / "background")
+        if dms:
+            dms_ipc("wallpaper", "set", images[name])
+    print(f"wallpaper: {name}")
+
+
+def check_webp():
+    """Most Omarchy wallpapers are WebP; without Qt's plugin DMS shows nothing."""
+    plugins = quiet("qmake6", "-query", "QT_INSTALL_PLUGINS").stdout.strip()
+    folders = [Path(p) for p in (plugins, "/usr/lib/qt6/plugins", "/usr/lib64/qt6/plugins") if p]
+    if any((p / "imageformats").is_dir() for p in folders) and not any((p / "imageformats/libqwebp.so").exists() for p in folders):
+        warn("Qt cannot read WebP, so most wallpapers will not show. Install qt6-imageformats, then: dms restart")
+
+
+# -------------------------------------------------------------------- commands
+
+
+def cmd_install(args):
+    for tool in ("git", "bash", "jq", "gawk"):
+        if not shutil.which(tool):
+            sys.exit(f"{tool} is required")
+    sources()
+    link(TOOL / "omarchy-lite", HOME / ".local/bin/omarchy-lite")
+    if not args.no_nvim:
+        install_nvim()
+    install_wiring()
+    set_theme(args.theme or current_theme() or "tokyo-night")
+    install_dms()
+    apply()
+    if not args.no_nvim:
+        install_nvim_plugins()
+    say("done. Change themes with the palette button on the bar, or: omarchy-lite set NAME")
+
+
+def cmd_set(args):
+    set_theme(args.name)
+
+
+def cmd_next(args):
+    show_wallpaper(1)
+
+
+def cmd_list(args):
+    themes = [describe(*item) for item in theme_dirs().items()]
+    if args.json:
+        print(json.dumps(themes))
+        return
+    for theme in themes:
+        print(f"{'*' if theme['current'] else ' '} {theme['id']:20} {theme['mode']}")
+
+
+def cmd_glass(args):
+    if not 5 <= args.percent <= 100:
+        sys.exit("percent is 5 (clear) to 100 (solid)")
+    mode = engine("omarchy-theme-color", "mode").stdout.strip() or "dark"
+    state = load(STATE, {})
+    state.setdefault("glass", {})[mode] = args.percent
+    write(STATE, json.dumps(state, indent=2))
+    apply()
+
+
+def cmd_uninstall(args):
+    """Put DMS settings back and unhook every config. Neovim stays."""
+    state = load(STATE, {})
+    path = DMS / "settings.json"
+    if "dms" in state and path.exists():
+        if dms_running():
+            dms_ipc("plugins", "disable", PLUGIN)
+        settings = load(path, {})
+        for key, value in state.pop("dms").items():
+            if value is None:
+                settings.pop(key, None)
+            else:
+                settings[key] = value
+        write(path, json.dumps(settings, indent=2))
+        write(STATE, json.dumps(state, indent=2))
+    (DMS / "plugins" / PLUGIN).unlink(missing_ok=True)
+    edit(CONFIG / "niri/config.kdl", lambda text: without_block(text, "//"))
+    for name in (".config/foot/foot.ini", ".config/ghostty/config", ".config/kitty/kitty.conf", ".zshrc", ".bashrc"):
+        edit(HOME / name, lambda text: without_block(text, "#"))
+    edit(CONFIG / "btop/btop.conf", lambda text: text.replace('color_theme = "current"', 'color_theme = "Default"'))
+    print("unhooked; the Neovim config and the downloads in", DATA, "are still there")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    commands = parser.add_subparsers(required=True, metavar="COMMAND")
+
+    def command(name, handler, text):
+        sub = commands.add_parser(name, help=text)
+        sub.set_defaults(handler=handler)
+        return sub
+
+    for name, text in (("install", "install, or repair an install"), ("update", "pull the newest Omarchy and reapply")):
+        sub = command(name, cmd_install, text)
+        sub.add_argument("--theme", help="theme to start with (default: the current one, else tokyo-night)")
+        sub.add_argument("--no-nvim", action="store_true", help="leave Neovim alone")
+    command("set", cmd_set, "switch theme").add_argument("name")
+    command("list", cmd_list, "list themes").add_argument("--json", action="store_true")
+    command("next", cmd_next, "next wallpaper of this theme")
+    command("glass", cmd_glass, "terminal opacity, kept separately for dark and light themes").add_argument("percent", type=int)
+    command("uninstall", cmd_uninstall, "unhook everything except Neovim")
+    args = parser.parse_args()
+    args.handler(args)
+
+
+if __name__ == "__main__":
+    main()

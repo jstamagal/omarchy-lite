@@ -1,0 +1,3 @@
+#!/bin/sh
+# niri.kdl.tpl picks the cursor here.
+exit 0

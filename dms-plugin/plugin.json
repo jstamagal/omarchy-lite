@@ -1,0 +1,14 @@
+{
+  "id": "omarchyThemes",
+  "name": "Omarchy Themes",
+  "description": "Pick an Omarchy theme for the whole desktop",
+  "version": "1.0.0",
+  "author": "John Stamagal",
+  "type": "widget",
+  "capabilities": [
+    "dankbar-widget"
+  ],
+  "component": "./OmarchyThemes.qml",
+  "icon": "palette",
+  "permissions": []
+}

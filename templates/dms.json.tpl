@@ -1,0 +1,42 @@
+{
+  "dark": {
+    "name": "Omarchy",
+    "primary": "{{ accent }}",
+    "primaryText": "{{ background }}",
+    "primaryContainer": "{{ mix accent background 60% }}",
+    "secondary": "{{ cyan }}",
+    "surface": "{{ background }}",
+    "surfaceText": "{{ foreground }}",
+    "surfaceVariant": "{{ mix background foreground 14% }}",
+    "surfaceVariantText": "{{ mix foreground background 15% }}",
+    "surfaceTint": "{{ accent }}",
+    "background": "{{ dark_background }}",
+    "backgroundText": "{{ foreground }}",
+    "outline": "{{ mix background foreground 55% }}",
+    "surfaceContainer": "{{ mix background foreground 5% }}",
+    "surfaceContainerHigh": "{{ mix background foreground 10% }}",
+    "error": "{{ red }}",
+    "warning": "{{ yellow }}",
+    "info": "{{ cyan }}"
+  },
+  "light": {
+    "name": "Omarchy",
+    "primary": "{{ accent }}",
+    "primaryText": "{{ background }}",
+    "primaryContainer": "{{ mix accent background 60% }}",
+    "secondary": "{{ cyan }}",
+    "surface": "{{ background }}",
+    "surfaceText": "{{ foreground }}",
+    "surfaceVariant": "{{ mix background foreground 14% }}",
+    "surfaceVariantText": "{{ mix foreground background 15% }}",
+    "surfaceTint": "{{ accent }}",
+    "background": "{{ dark_background }}",
+    "backgroundText": "{{ foreground }}",
+    "outline": "{{ mix background foreground 55% }}",
+    "surfaceContainer": "{{ mix background foreground 5% }}",
+    "surfaceContainerHigh": "{{ mix background foreground 10% }}",
+    "error": "{{ red }}",
+    "warning": "{{ yellow }}",
+    "info": "{{ cyan }}"
+  }
+}

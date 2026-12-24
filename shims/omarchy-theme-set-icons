@@ -1,0 +1,3 @@
+#!/bin/sh
+# The app icon set belongs to Omarchy's own shell; keep this desktop's icons.
+exit 0

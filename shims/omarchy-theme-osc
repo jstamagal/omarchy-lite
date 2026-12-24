@@ -1,0 +1,3 @@
+#!/bin/sh
+# The same colours as foot.ini.tpl, which lifts the dim grey for glass.
+exec cat "$HOME/.local/state/omarchy/current/osc"
